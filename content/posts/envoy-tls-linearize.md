@@ -3,18 +3,20 @@ title: "A Copy That Never Stops Copying"
 date: 2026-08-14T10:00:00+08:00
 draft: false
 tags: ["envoy", "performance", "tls", "cpp", "buffers"]
-summary: "Envoy's TLS write path copies 16 KB for every 16 KB it sends, for the life of a connection. What causes it, and the change that fixes it."
+summary: "On large HTTP/1 responses, Envoy's TLS write path can copy every byte it sends. What causes it, the change that fixes it, and what end-to-end tests showed."
 ---
 
-Envoy's TLS write path copies 16 KB for every 16 KB it sends — not occasionally, but for the life of a connection. This is what causes it and how the fix works.
+On large HTTP/1 responses, Envoy's TLS write path can copy 16 KB for every 16 KB it sends, and it keeps doing so until the write buffer empties. This is what causes it and how the fix works.
+
+*Updated December 31 after [end-to-end tests](#end-to-end). The first version said the copying lasts for the life of a connection and affects any HTTP response. It lasts until the write buffer empties, and the fix does not help HTTP/2. The CPU numbers are also lower than the original benchmark suggested.*
 
 | | |
 | --- | --- |
 | Where | `SslSocket::doWrite` |
-| Cost | one 16 KB malloc + 16 KB memcpy + free, per 16 KB of TLS egress |
-| Trigger | any HTTP response: small headers in front of a full-size body |
+| Cost | one 16 KB malloc + 16 KB memcpy + free, per 16 KB sent while the buffer is misaligned |
+| Trigger | an HTTP/1 response with small headers in front of a body of several 16 KB slices |
 | Fix | write the contiguous front slice as one short TLS record |
-| Result | **−10.3% CPU** on the affected path, copies per iteration **10 → 1** |
+| Result | 1 MB responses: bytes copied **96% → 2%**, CPU **about −6%** with an allocator that behaves like tcmalloc |
 
 ## The line
 
@@ -24,9 +26,9 @@ int rc = SSL_write(rawSsl(), write_buffer.linearize(bytes_to_write), bytes_to_wr
 
 `SSL_write()` needs contiguous memory. Envoy's write buffer is a chain of slices. `linearize()` bridges them: if the front slice already holds enough it returns a pointer for free, otherwise it allocates a slice, copies into it, and returns that.
 
-It reads like a fallback for an awkward case. On a proxied response it is the steady state.
+It reads like a fallback for an awkward case. On a large proxied HTTP/1 response it can be the steady state.
 
-## Why it never recovers
+## Why it doesn't recover on its own
 
 Two numbers matter, and they are the same number: the most Envoy hands to one `SSL_write()` is **16384** bytes, and `Slice::default_slice_size_` — the size of each slice the read path reserves — is also **16384**.
 
@@ -36,13 +38,18 @@ The short slice at the front is the response headers. `ConnectionImpl::write()` 
 
 Here is what `linearize(16384)` does to that buffer:
 
-**The leftover is always exactly H**, for any H. The copy takes H bytes off the front and leaves H bytes behind on the next slice, so the offset is conserved rather than worn down. The short slice in the "after" state is a *different* H bytes — the tail of slice 2, not the original headers.
+**While the slices behind it are full, the leftover is exactly H**, for any H. The copy takes H bytes off the front and leaves H bytes behind on the next slice, so the offset is conserved rather than worn down. The short slice in the "after" state is a *different* H bytes — the tail of slice 2, not the original headers.
 
-Call a buffer in this shape — a short slice of H bytes sitting ahead of full-size ones — a **misaligned chain**. The point is that `linearize()` does not clear it. It reproduces it, so every write from then on allocates and copies 16 KB.
+Call a buffer in this shape — a short slice of H bytes sitting ahead of full-size ones — a **misaligned chain**. The point is that `linearize()` does not clear it. It reproduces it, so the writes that follow keep allocating and copying 16 KB.
+
+Two things change the picture on real traffic:
+
+- **Partial slices move the offset.** When a read fills only part of a slice, the leftover after the next copy is no longer H. It can grow to several KB. The chain is still misaligned, just by a different amount.
+- **An empty buffer resets it.** If the client reads fast enough to drain the buffer, the next batch of body data starts on a slice boundary and needs no copy. The copying persists only while data stays queued, either within one large batch or because the client is slower than the upstream.
 
 <figure>
 <svg width="100%" viewBox="0 0 720 320" role="img" xmlns="http://www.w3.org/2000/svg" style="max-width:720px">
-<title>Why the write buffer never re-aligns</title>
+<title>Why the write buffer does not re-align while data is queued</title>
 <desc>Step one: the buffer is a short header slice of H bytes ahead of full 16 KB slices. Step two: linearize copies H plus 16384 minus H into a fresh 16 KB slice and drains that much, which leaves the second slice holding exactly H bytes. Step three: writing and draining the fresh slice returns the buffer to the shape it had in step one, so the next write copies again.</desc>
 <rect x="1" y="1" width="718" height="318" rx="10" fill="#ffffff" stroke="#d0d7de"/>
 <text x="24" y="30" font-family="system-ui,sans-serif" font-size="11" font-weight="600" fill="#8C1D1D">1 — the write buffer: headers ahead of full-size body slices</text>
@@ -80,19 +87,19 @@ Call a buffer in this shape — a short slice of H bytes sitting ahead of full-s
 <path d="M668 243 C 702 243 702 55 668 55" fill="none" stroke="#B22B2B" stroke-width="1.6"/>
 <path d="M674 61 L 666 54 L 674 48" fill="none" stroke="#B22B2B" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
 <text x="640" y="152" font-family="system-ui,sans-serif" font-size="10.5" font-weight="600" fill="#B22B2B" text-anchor="end">repeats</text>
-<text x="360" y="298" font-family="system-ui,sans-serif" font-size="11.5" font-weight="600" fill="#8C1D1D" text-anchor="middle">One 16 KB malloc + one 16 KB memcpy + one free, per 16 KB, for the life of the connection.</text>
+<text x="360" y="298" font-family="system-ui,sans-serif" font-size="11.5" font-weight="600" fill="#8C1D1D" text-anchor="middle">One 16 KB malloc + one 16 KB memcpy + one free, per 16 KB, until the buffer empties.</text>
 </svg>
 <figcaption><code>linearize()</code> reproduces the exact shape it was called to remove, so the next write faces the same buffer as the last one.</figcaption>
 </figure>
 
 ## The fix
 
-When a write would have to copy again right after the last one did, write just the contiguous front slice instead. That is one short TLS record, and from then on the buffer is aligned and the writes that follow cost no copy at all.
+When a write would have to copy again right after the last one did, write just the contiguous front slice instead. That is one short TLS record. The buffer is then aligned, and the full slices that follow are written without a copy.
 
 <figure>
 <svg width="100%" viewBox="0 0 720 300" role="img" xmlns="http://www.w3.org/2000/svg" style="max-width:720px">
 <title>How one short record escapes the cycle</title>
-<desc>Step one: copied last write and about to copy again. Step two: write only the 200-byte front slice as a short record and drain it. Step three: the buffer now starts on a slice boundary, so every following write is contiguous and free.</desc>
+<desc>Step one: copied last write and about to copy again. Step two: write only the 200-byte front slice as a short record and drain it. Step three: the buffer now starts on a slice boundary, so the full slices that follow are contiguous and free.</desc>
 <rect x="1" y="1" width="718" height="298" rx="10" fill="#ffffff" stroke="#d0d7de"/>
 <text x="24" y="32" font-family="system-ui,sans-serif" font-size="11" font-weight="600" fill="#8C1D1D">1 — copied last write, about to copy again</text>
 <rect x="24" y="42" width="58" height="30" rx="5" fill="#FDF0EF" stroke="#B22B2B"/>
@@ -116,10 +123,10 @@ When a write would have to copy again right after the last one did, write just t
 <rect x="402" y="192" width="185" height="30" rx="5" fill="#E1F5EE" stroke="#0F6E56"/>
 <text x="494" y="212" font-family="system-ui,sans-serif" font-size="11.5" fill="#085041" text-anchor="middle">16 KB</text>
 <text x="600" y="212" font-family="system-ui,sans-serif" font-size="12" fill="#57606a">…</text>
-<text x="24" y="256" font-family="system-ui,sans-serif" font-size="11.5" font-weight="600" fill="#085041">Every write from here on is contiguous: no allocation, no memcpy.</text>
+<text x="24" y="256" font-family="system-ui,sans-serif" font-size="11.5" font-weight="600" fill="#085041">The full slices from here on are contiguous: no allocation, no memcpy.</text>
 <text x="24" y="278" font-family="system-ui,sans-serif" font-size="11.5" fill="#57606a">The cost isn't avoided — it's paid once instead of on every write.</text>
 </svg>
-<figcaption>One short record buys permanent alignment. That is the trade the change makes.</figcaption>
+<figcaption>One short record restores alignment until the next partial slice. That is the trade the change makes.</figcaption>
 </figure>
 
 ### The rule, in three cases
@@ -153,12 +160,14 @@ All three conditions in the middle case are load-bearing. Dropping either of the
 
 ### Why "the last write had to copy", and not a size threshold
 
-A natural guard would be "only write the front slice directly if it is large enough to be worth a syscall". It never fires. A threshold asks whether the front slice is *big*; the state it needs to act on is the one where the front slice is permanently *small* — held at H by the conservation shown above. The answer is no on exactly the writes where the fast path would help.
+A natural guard would be "only write the front slice directly if it is large enough to be worth a syscall". It misses the main case. A threshold asks whether the front slice is *big*; the state it needs to act on is usually one where the front slice is *small* — held at H by the full slices behind it, as shown above. The answer is no on most of the writes where the fast path would help.
+
+An upper limit is wrong too. Partial slices can push the leftover to several KB, and one short record fixes that chain just as well.
 
 <figure>
 <svg width="100%" viewBox="0 0 720 200" role="img" xmlns="http://www.w3.org/2000/svg" style="max-width:720px">
-<title>Why a size threshold can never fire</title>
-<desc>A scale of front-slice size from 0 to 16 KB. The fast path opens only above a 4 KB threshold, but on a misaligned chain the front slice stays at 200 bytes, far below it, so the guard is never true.</desc>
+<title>Why a size threshold misses the main case</title>
+<desc>A scale of front-slice size from 0 to 16 KB. The fast path opens only above a 4 KB threshold, but with full slices behind it the front slice stays at 200 bytes, far below it, so the guard is not true.</desc>
 <rect x="1" y="1" width="718" height="198" rx="10" fill="#ffffff" stroke="#d0d7de"/>
 <text x="24" y="32" font-family="system-ui,sans-serif" font-size="13" font-weight="600" fill="#1f2328">Front slice size — where each path applies</text>
 <rect x="60" y="60" width="150" height="30" fill="#FDF0EF" stroke="#B22B2B" stroke-width="1"/>
@@ -171,10 +180,10 @@ A natural guard would be "only write the front slice directly if it is large eno
 <text x="660" y="114" font-family="system-ui,sans-serif" font-size="11" fill="#57606a" text-anchor="middle">16 KB</text>
 <line x1="67" y1="60" x2="67" y2="150" stroke="#B22B2B" stroke-width="2"/>
 <circle cx="67" cy="60" r="4" fill="#B22B2B"/>
-<text x="82" y="146" font-family="system-ui,sans-serif" font-size="11.5" font-weight="600" fill="#8C1D1D">front slice on a misaligned chain: 200 B, permanently</text>
-<text x="24" y="180" font-family="system-ui,sans-serif" font-size="11.5" fill="#57606a">The fast path opens at 4 KB. A misaligned chain holds the front slice at H. The guard is never true.</text>
+<text x="82" y="146" font-family="system-ui,sans-serif" font-size="11.5" font-weight="600" fill="#8C1D1D">front slice with full slices behind it: stays at 200 B</text>
+<text x="24" y="180" font-family="system-ui,sans-serif" font-size="11.5" fill="#57606a">The fast path opens at 4 KB. Full slices behind it hold the front slice at H, so the guard is not true.</text>
 </svg>
-<figcaption>A threshold tests for a large front slice. A misaligned chain never has one, so no threshold value helps.</figcaption>
+<figcaption>A threshold tests for a large front slice. After response headers the front slice is small, and it stays small.</figcaption>
 </figure>
 
 ### Why the slice behind it has to be checked
@@ -251,7 +260,11 @@ Measured in that test, 64 slices of each size:
 
 Nearly double the records and `writev` syscalls, for identical bytes copied. A 2-byte TLS record still costs about 24 bytes on the wire and one full syscall.
 
-4096 is in the table to show the problem is not about awkward remainders: it divides 16 KB exactly, so nothing is stranded, and the short record writes a whole 4096-byte slice instead. The slice behind it is still 4096, so the next write copies anyway. Any chain of equal sub-16 KB slices fails this way; the odd sizes just make it look worse. Real buffers take that shape whenever framing is interleaved with data — HTTP/1 chunked encoding, small HTTP/2 frames, `addBufferFragment` chains.
+4096 is in the table to show the problem is not about awkward remainders: it divides 16 KB exactly, so nothing is stranded, and the short record writes a whole 4096-byte slice instead. The slice behind it is still 4096, so the next write copies anyway. Any chain of equal sub-16 KB slices fails this way; the odd sizes just make it look worse. Real buffers take that shape when a body arrives in many small pieces, such as small HTTP/1 chunks, small HTTP/2 frames or `addBufferFragment` chains.
+
+Large chunked responses are different. Envoy writes one chunk header per batch of body data, not per slice, so full slices still follow it and the fix works.
+
+HTTP/2 is the case it cannot fix. Every DATA payload gets its own 9-byte frame header slice, so the buffer is `[9][16384][9][16384]…`. The slice behind the front one is usually another 9-byte header, the check fails, and nearly every write still copies.
 
 The check also means a write that drains the whole buffer is never split in two, since it can only pass when data remains behind the front slice.
 
@@ -267,7 +280,9 @@ One ordering detail: that pending write is cleared *before* `write_buffer.drain(
 
 ## Results
 
-Eight alternating paired runs — baseline, fixed, baseline, fixed — so machine interference lands on both arms:
+### Microbenchmark
+
+This benchmark feeds a misaligned chain straight to `SSL_write()`, with no HTTP or proxying around it. Eight alternating paired runs — baseline, fixed, baseline, fixed — so machine interference lands on both arms:
 
 <figure>
 <svg width="100%" viewBox="0 0 720 290" role="img" xmlns="http://www.w3.org/2000/svg" style="max-width:720px">
@@ -317,7 +332,43 @@ Eight alternating paired runs — baseline, fixed, baseline, fixed — so machin
 | misaligned | **−10.3%** | 8 of 8 pairs faster, −8.2% to −12.6% |
 | aligned (control) | +0.2% | signs mixed — no regression |
 
-The timing is macOS, where a memcpy is cheap relative to a syscall; the balance differs in production. The deterministic number is the copy counter: **10 copies per iteration → 1**.
+The copy counter is deterministic: **10 copies per iteration → 1**. The timing is not the number to expect in production. It is from macOS, whose allocator makes freeing a 16 KB block expensive, and the end-to-end runs below show how much that matters.
+
+### End to end
+
+I then ran an optimized Envoy as a TLS proxy over real sockets on loopback, with the fix off and on. The first question was whether it is safe. Response and upload bodies were compared byte for byte over HTTP/1, HTTP/2 and plain TCP proxying, on TLS 1.2 and 1.3, with slow readers that force retries and clients that disconnect mid-response. There was no corruption and no crash.
+
+The second was how much copying it removes. This is the share of bytes sent that went through a copy:
+
+| traffic | fix off | fix on |
+| --- | --- | --- |
+| HTTP/1, 64 KB | 99.6% | 24.9% |
+| HTTP/1, 256 KB | 99.6% | 6.3% |
+| HTTP/1, 1 MB | 96.4% | 1.7% |
+| HTTP/1 chunked, 100 MB | 100% | 7.8% |
+| HTTP/1, 20 MB, clients slower than the upstream | 96.9% | 0.2% |
+| HTTP/1, 100 MB, fast clients | 1.0% | 0.0% |
+| HTTP/1, 1 MB, 32 KB connection buffer limit | 3.1% | 1.6% |
+| HTTP/2, 100 MB | 99.9% | 99.7% |
+
+The fast 100 MB download barely copies even without the fix, because the client keeps emptying the buffer. A small `per_connection_buffer_limit_bytes` has a similar effect on the 1 MB response: little data is ever queued, so there is little to save.
+
+The third was CPU. These are medians of paired runs in randomized order, in cycles per byte, for the whole Envoy process. I ran them with the macOS allocator, and again with a small shim that keeps freed 16 KB blocks for reuse, as tcmalloc does:
+
+| traffic | macOS allocator | tcmalloc-like shim |
+| --- | --- | --- |
+| HTTP/1, 64 KB | −2.7% (within noise) | no clear change |
+| HTTP/1, 256 KB | −9.2% | −3.2% |
+| HTTP/1, 1 MB | −14.2% | −6.0% |
+| HTTP/1 chunked, 100 MB | −15.1% | −5.2% |
+| HTTP/1, 20 MB, slow clients | −20.6% | −6.8% (6 noisy pairs) |
+| HTTP/2, 100 MB | no change | no change |
+
+More than half of the macOS gain comes from the allocator, which hands each freed 16 KB block back to the kernel. The right-hand column is closer to what a tcmalloc build should see.
+
+The fix also has a cost. A 64 KB response takes about 20% more TLS records, with no clear CPU gain in return.
+
+All of this is macOS over loopback, and the shim is not tcmalloc itself. I have not measured Linux yet, where syscalls cost a different amount.
 
 ## Rollout
 
