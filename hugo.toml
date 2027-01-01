@@ -1,5 +1,5 @@
 baseURL = "https://botengyao.github.io/"
-title = "Boteng Yao"
+title = "1~X's blog"
 theme = "PaperMod"
 locale = "en-us"
 
@@ -16,8 +16,8 @@ pagination.pagerSize = 10
 
 [params]
   env = "production"
-  title = "Boteng Yao"
-  description = "Boteng Yao's blog"
+  title = "1~X's blog"
+  description = "1~X's blog"
   author = "Boteng Yao"
   DateFormat = "2006-01-02"
   defaultTheme = "auto"
